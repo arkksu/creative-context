@@ -1,0 +1,13 @@
+id = "creative_context"
+name = "Creative Context"
+version = "0.1.0"
+description = "Hold Left Alt in Creative to toggle building tools."
+authors = []
+api = "0.2"
+side = "client"
+capabilities = ["registries"]
+
+[native]
+game = "26.3"
+horizon = "7da7e25c748039625d5e870caa77112e8feba167"
+mixins = "4b21053b491513f3991272cca1898e39889de06c"

@@ -54,7 +54,7 @@ pub fn command(host: &dyn ClientHost, on: [bool; 9], attack: bool) -> Option<Str
                 (
                     p,
                     normal([h.x, h.y, h.z], p),
-                    Some(host.client_session().client_level()?.block_state(host, p)?),
+                    Some(host.level(host.dimension())?.block_state(host, p)?),
                     true,
                 )
             } else if on[3] && !attack {
@@ -83,7 +83,7 @@ pub fn command(host: &dyn ClientHost, on: [bool; 9], attack: bool) -> Option<Str
                 }
             }
             if on[6] {
-                let current = host.client_session().client_level()?.block_state(host, p)?;
+                let current = host.level(host.dimension())?.block_state(host, p)?;
                 if !matches!(
                     host.block_state_string(current)?.as_str(),
                     "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air"
@@ -98,7 +98,7 @@ pub fn command(host: &dyn ClientHost, on: [bool; 9], attack: bool) -> Option<Str
     } else if on[5] {
         let state = state?;
         if host
-            .block_entity(host.client_session().client_level()?, p)
+            .block_entity(host.level(host.dimension())?, p)
             .is_some()
         {
             return None;

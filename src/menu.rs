@@ -45,14 +45,16 @@ pub fn hit([x, y]: [f32; 2], [mx, my]: [f32; 2]) -> Option<Hit> {
     if !(0.0..180.).contains(&dx) {
         return None;
     }
-    if (65.0..84.).contains(&b) && dx % 60. < 59. {
+    if (45.0..64.).contains(&b) && dx % 60. < 59. {
         return Some(Hit::Mode((dx / 60.) as usize));
     }
-    if (87.0..167.).contains(&b) {
-        let row = (b - 87.) as u8 / 20;
-        return Some(Hit::Slot(((row + 1) % 4) * 9 + dx as u8 / 20));
-    }
-    None
+    (147.0..167.)
+        .contains(&b)
+        .then_some(Hit::Slot(dx as u8 / 20))
+}
+
+pub fn selected(host: &dyn ClientHost) -> Option<u8> {
+    host.local_player()?.selected_slot(host).map(|i| i as u8)
 }
 
 pub fn draw(host: &dyn ClientHost, e: &mut GuiRenderPostEvent<'_>, s: &mut State) {
@@ -118,25 +120,31 @@ pub fn draw(host: &dyn ClientHost, e: &mut GuiRenderPostEvent<'_>, s: &mut State
     for (i, name) in ["Survival", "Spectator", "Adventure"].iter().enumerate() {
         let l = x + 28. + 60. * i as f32;
         let over = hover == Some(Hit::Mode(i));
-        tile!(l, y + 65., 59., 0xff565656, over);
+        tile!(l, y + 45., 59., 0xff565656, over);
         let width = d.text_width(name);
-        d.text(name, [l + (59. - width) / 2., y + 70.], 0xffffffff, true);
+        d.text(name, [l + (59. - width) / 2., y + 50.], 0xffffffff, true);
         if over {
             tip = command(i);
         }
     }
-    let inv = host.local_inventory().unwrap_or_default();
-    let selected = host.local_selected_slot();
-    d.fill([x + 27., y + 86., 182., 82.], 0xeb080808);
+    // The published SDK returns non-empty stacks in order, without slot indices.
+    // Keep this preview separate from the numbered, interactive hotbar.
+    let inv = host
+        .local_player()
+        .and_then(|p| p.inventory(host))
+        .unwrap_or_default();
+    let selected = selected(host);
+    let held = host.local_held_stack(Hand::Main);
+    d.fill([x + 27., y + 66., 182., 102.], 0xeb080808);
     d.fill([x + 27., y + 146., 182., 22.], 0xffe6f4d0);
-    for j in 0..36 {
-        let slot = (j + 9) % 36;
+    for j in 0..45 {
+        let slot = j % 9;
         let l = x + 28. + (j % 9) as f32 * 20.;
-        let t = y + 87. + (j / 9) as f32 * 20.;
-        let over = hover == Some(Hit::Slot(slot as u8));
+        let t = y + 67. + (j / 9) as f32 * 20.;
+        let over = (l..l + 20.).contains(&cursor[0]) && (t..t + 20.).contains(&cursor[1]);
         d.fill(
             [l, t, 20., 20.],
-            if selected == Some(slot as u8) {
+            if j >= 36 && selected == Some(slot as u8) {
                 0xffffffff
             } else {
                 0xff787878
@@ -147,11 +155,20 @@ pub fn draw(host: &dyn ClientHost, e: &mut GuiRenderPostEvent<'_>, s: &mut State
             [l + 2., t + 2., 16., 16.],
             if over { 0xff777777 } else { 0xff212019 },
         );
-        if let Some(Some(stack)) = inv.get(slot) {
+        let stack = if j < 36 {
+            inv.get(j)
+        } else if selected == Some(slot as u8) {
+            held.as_ref()
+        } else {
+            None
+        };
+        if let Some(stack) = stack {
             d.item_stack(stack, [l + 2., t + 2.], 16.);
             if over {
                 tip = host.hover_name(stack);
             }
+        } else if j >= 36 {
+            d.text(&(slot + 1).to_string(), [l + 7., t + 6.], 0xffdddddd, true);
         }
     }
     let l = x + 218.;

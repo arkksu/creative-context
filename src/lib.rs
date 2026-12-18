@@ -75,10 +75,10 @@ impl Hooks for Context {
             if !own {
                 s.origin = None;
             }
-            if own || !host.mouse_grabbed() {
+            if own || host.current_screen().is_some() {
                 s.support = None;
             }
-            (pressed && host.mouse_grabbed(), s.pending.take())
+            (pressed && host.current_screen().is_none(), s.pending.take())
         };
         if own && active {
             match pending {
@@ -89,11 +89,6 @@ impl Hooks for Context {
                 }
                 Some(menu::Hit::Slot(i)) if i < 9 => {
                     let _ = host.select_hotbar_slot(i);
-                }
-                Some(menu::Hit::Slot(i)) => {
-                    if !host.swap_inventory_slots(i, i % 9) {
-                        let _ = host.chat_line(Text::literal("Slot swap unavailable"));
-                    }
                 }
                 _ => {}
             }
@@ -147,7 +142,7 @@ impl Hooks for Context {
         let mut s = self.0.lock().unwrap();
         let slot = match s.pending {
             Some(menu::Hit::Slot(i)) if i < 9 => i,
-            None => host.local_selected_slot().unwrap_or(0),
+            None => menu::selected(host).unwrap_or(0),
             _ => return Flow::Cancel,
         };
         s.pending = Some(menu::Hit::Slot(
@@ -161,7 +156,7 @@ impl Hooks for Context {
         host: &mut dyn ClientHost,
         e: &mut ClientClickInputEvent,
     ) -> Option<ClickInput> {
-        if !host.mouse_grabbed() || !creative(host) {
+        if host.current_screen().is_some() || !creative(host) {
             return None;
         }
         let mut s = self.0.lock().unwrap();
@@ -253,8 +248,9 @@ mod tests {
         let o = [10., 30.];
         assert_eq!(menu::hit(o, [10., 30.]), Some(menu::Hit::Toggle(8)));
         assert_eq!(menu::hit(o, [10., 50.]), None);
-        assert_eq!(menu::hit(o, [38., 117.]), Some(menu::Hit::Slot(9)));
+        assert_eq!(menu::hit(o, [38., 117.]), None);
         assert_eq!(menu::hit(o, [217., 196.]), Some(menu::Hit::Slot(8)));
+        assert_eq!(menu::hit(o, [38., 177.]), Some(menu::Hit::Slot(0)));
         assert_eq!(menu::hit(o, [218., 196.]), None);
     }
 }

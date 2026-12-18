@@ -3,11 +3,17 @@ use std::sync::Mutex;
 
 const ID: &str = "creative_context";
 const ALT: &str = "key.keyboard.left.alt";
-const LABELS: [&str; 2] = ["Fast Place", "Bulldozer"];
+mod features;
+mod menu;
+fn available(i: usize) -> bool {
+    i < 8
+}
 
 #[derive(Default)]
 struct State {
-    enabled: [bool; 2],
+    enabled: [bool; 9],
+    blocked: [bool; 2],
+    pending: Option<menu::Hit>,
     alt: bool,
     origin: Option<[f32; 2]>,
     support: Option<BlockPos>,
@@ -18,14 +24,6 @@ fn creative(host: &dyn ClientHost) -> bool {
 }
 
 impl State {
-    fn hit(&self, [x, y]: [f32; 2]) -> Option<usize> {
-        let [left, top] = self.origin?;
-        let dy = y - top;
-        let row = (dy / 23.) as usize;
-        ((left..left + 116.).contains(&x) && dy >= 0. && row < LABELS.len() && dy % 23. < 21.)
-            .then_some(row)
-    }
-
     fn adjust(
         &mut self,
         repeat: bool,
@@ -67,7 +65,7 @@ impl Hooks for Context {
         let own = host.mod_screen() == Some(ID);
         let active = creative(host);
         let down = active && host.is_key_down(ALT);
-        let open = {
+        let (open, pending) = {
             let mut s = self.0.lock().unwrap();
             let pressed = down && !s.alt;
             if !active {
@@ -80,8 +78,26 @@ impl Hooks for Context {
             if own || !host.mouse_grabbed() {
                 s.support = None;
             }
-            pressed && host.mouse_grabbed()
+            (pressed && host.mouse_grabbed(), s.pending.take())
         };
+        if own && active {
+            match pending {
+                Some(menu::Hit::Mode(i)) => {
+                    if let Err(msg) = host.send_chat(&menu::command(i)) {
+                        let _ = host.chat_line(Text::literal(msg));
+                    }
+                }
+                Some(menu::Hit::Slot(i)) if i < 9 => {
+                    let _ = host.select_hotbar_slot(i);
+                }
+                Some(menu::Hit::Slot(i)) => {
+                    if !host.swap_inventory_slots(i, i % 9) {
+                        let _ = host.chat_line(Text::literal("Slot swap unavailable"));
+                    }
+                }
+                _ => {}
+            }
+        }
         if own && !down {
             host.close_screen();
         } else if open {
@@ -93,36 +109,7 @@ impl Hooks for Context {
         if host.mod_screen() != Some(ID) || !creative(host) {
             return;
         }
-        let [w, h] = event.batch.size();
-        let x = (w * 0.5 - 155.).max(6.).floor();
-        let y = (h * 0.5 - 22.).floor();
-        let mut s = self.0.lock().unwrap();
-        s.origin = Some([x, y]);
-        let hover = s.hit(host.cursor());
-        event.batch.fill([x - 4., y - 20., 124., 68.], 0xd51b1d24);
-        event
-            .batch
-            .text("Capabilities", [x + 4., y - 14.], 0xffeeeeee, true);
-        for (i, label) in LABELS.iter().enumerate() {
-            let top = y + i as f32 * 23.;
-            let on = s.enabled[i];
-            if hover == Some(i) {
-                event.batch.fill([x - 1., top - 1., 118., 23.], 0xffeeeeee);
-            }
-            event.batch.fill(
-                [x, top, 116., 21.],
-                if on { 0xff306d47 } else { 0xff43454c },
-            );
-            event
-                .batch
-                .text(label, [x + 6., top + 6.], 0xffffffff, true);
-            event.batch.text(
-                if on { "ON" } else { "OFF" },
-                [x + 92., top + 6.],
-                0xffffffff,
-                false,
-            );
-        }
+        menu::draw(host, event, &mut self.0.lock().unwrap());
     }
 
     fn screen_mouse_button_pressed_pre(
@@ -132,13 +119,41 @@ impl Hooks for Context {
     ) -> Flow {
         if e.button == 0 && host.mod_screen() == Some(ID) && creative(host) {
             let mut s = self.0.lock().unwrap();
-            if let Some(i) = s.hit(host.cursor()) {
-                s.enabled[i] = !s.enabled[i];
+            if let Some(hit) = s.origin.and_then(|o| menu::hit(o, host.cursor())) {
+                match hit {
+                    menu::Hit::Toggle(i) if available(i) => {
+                        s.enabled[i] = !s.enabled[i];
+                    }
+                    menu::Hit::Toggle(_) => {}
+                    menu::Hit::Reset => s.enabled = [false; 9],
+                    other => s.pending = Some(other),
+                }
+                s.blocked = [false; 2];
                 s.support = None;
                 return Flow::Cancel;
             }
         }
         Flow::Continue
+    }
+
+    fn screen_mouse_scrolled_pre(
+        &self,
+        host: &dyn ClientHost,
+        e: &mut ScreenMouseScrolledPreEvent<'_>,
+    ) -> Flow {
+        if host.mod_screen() != Some(ID) || !creative(host) || e.scroll[1] == 0. {
+            return Flow::Continue;
+        }
+        let mut s = self.0.lock().unwrap();
+        let slot = match s.pending {
+            Some(menu::Hit::Slot(i)) if i < 9 => i,
+            None => host.local_selected_slot().unwrap_or(0),
+            _ => return Flow::Cancel,
+        };
+        s.pending = Some(menu::Hit::Slot(
+            (slot + if e.scroll[1] > 0. { 8 } else { 1 }) % 9,
+        ));
+        Flow::Cancel
     }
 
     fn client_click_input(
@@ -152,6 +167,25 @@ impl Hooks for Context {
         let mut s = self.0.lock().unwrap();
         if !s.enabled.contains(&true) {
             return None;
+        }
+        let v = e.vanilla;
+        let attack = v.attack_clicks > 0;
+        let line =
+            if !e.held_repeat && (attack || v.use_clicks > 0) && s.enabled[2..8].contains(&true) {
+                features::command(host, s.enabled, attack)
+            } else {
+                None
+            };
+        let suppressed = features::suppress(v, &mut s.blocked, line.as_ref().map(|_| attack));
+        if let Some(line) = line {
+            drop(s);
+            if let Err(msg) = host.send_chat(&line) {
+                let _ = host.chat_line(Text::literal(msg));
+            }
+            return suppressed;
+        }
+        if suppressed.is_some() {
+            return suppressed;
         }
         let target = match host.crosshair_target() {
             Some(CrosshairTarget::Block { pos, .. }) => Some(pos),
@@ -216,14 +250,11 @@ mod tests {
     }
     #[test]
     fn gaps_and_edges_do_not_toggle() {
-        let s = State {
-            origin: Some([10., 30.]),
-            ..Default::default()
-        };
-        assert_eq!(s.hit([10., 30.]), Some(0));
-        assert_eq!(s.hit([10., 51.]), None);
-        assert_eq!(s.hit([10., 53.]), Some(1));
-        assert_eq!(s.hit([126., 53.]), None);
-        assert_eq!(s.hit([10., 76.]), None);
+        let o = [10., 30.];
+        assert_eq!(menu::hit(o, [10., 30.]), Some(menu::Hit::Toggle(8)));
+        assert_eq!(menu::hit(o, [10., 50.]), None);
+        assert_eq!(menu::hit(o, [38., 117.]), Some(menu::Hit::Slot(9)));
+        assert_eq!(menu::hit(o, [217., 196.]), Some(menu::Hit::Slot(8)));
+        assert_eq!(menu::hit(o, [218., 196.]), None);
     }
 }

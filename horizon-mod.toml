@@ -1,6 +1,6 @@
 id = "creative_context"
 name = "Creative Context"
-version = "0.2.1"
+version = "0.3.0"
 description = "Hold Left Alt in Creative to toggle building tools."
 authors = []
 api = "0.2"
@@ -11,3 +11,10 @@ capabilities = ["registries"]
 game = "26.3"
 horizon = "7ec3f5b46c2cd06bff377e8080bffef3e7edff19"
 mixins = "e59da9094f0c2fdda6c627fe9eff22dec6a906f0"
+
+[[native.mixin]]
+id = "builder_tick"
+target = "horizon_client::game::remote::Game::tick_remote"
+kind = "HEAD"
+helper = "src/mixins/builder_tick.rs"
+bindings = [{ name = "game", ty = "&mut Game<'_>", value = "&mut *self" }]

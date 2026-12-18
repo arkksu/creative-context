@@ -1,21 +1,55 @@
 use mod_api::{self, *};
-use std::sync::Mutex;
+use std::sync::{
+    Mutex,
+    atomic::{AtomicU8, AtomicU16, Ordering::Relaxed},
+};
+mod hotbars;
+pub use hotbars::refresh;
+use hotbars::{BANK, Edit};
+static LEVEL: AtomicU8 = AtomicU8::new(0);
+static SPEED: AtomicU16 = AtomicU16::new(100);
+type Action = ([i32; 3], bool, String);
+static REQUEST: Mutex<Option<Action>> = Mutex::new(None);
+pub fn needs_rows() -> bool {
+    BANK.lock().unwrap().edit.is_some()
+}
+pub fn client_tick(level: u8, building: bool) -> (f32, Option<Action>) {
+    LEVEL.store(level, Relaxed);
+    let request = REQUEST.lock().unwrap().take();
+    if !building {
+        SPEED.store(100, Relaxed);
+    }
+    (f32::from(SPEED.load(Relaxed)) / 100., request)
+}
+fn can_open(mode: Option<GameMode>, permission: u8) -> bool {
+    mode.is_some_and(|m| m == GameMode::Creative || permission > 0)
+}
+fn allowed(host: &dyn ClientHost) -> bool {
+    can_open(
+        host.local_player().and_then(|p| p.game_mode(host)),
+        LEVEL.load(Relaxed),
+    )
+}
 
 const ID: &str = "creative_context";
 const ALT: &str = "key.keyboard.left.alt";
 mod features;
 mod menu;
 fn available(i: usize) -> bool {
-    i < 8
+    i < 5
 }
 
 #[derive(Default)]
 struct State {
-    enabled: [bool; 9],
+    enabled: [bool; 5],
+    dragging: Option<usize>,
+    sliding: bool,
+    confirm: bool,
     blocked: [bool; 2],
     pending: Option<menu::Hit>,
     alt: bool,
     origin: Option<[f32; 2]>,
+    anchor: Option<[f32; 2]>,
     support: Option<BlockPos>,
 }
 
@@ -63,23 +97,50 @@ struct Context(Mutex<State>);
 impl Hooks for Context {
     fn client_tick_pre(&self, host: &mut dyn ClientHost, _: &mut ClientTickPreEvent) {
         let own = host.mod_screen() == Some(ID);
-        let active = creative(host);
+        let active = allowed(host);
+        if host.local_player().is_none() {
+            LEVEL.store(0, Relaxed);
+        }
+        if !creative(host) {
+            SPEED.store(100, Relaxed);
+            *REQUEST.lock().unwrap() = None;
+            *BANK.lock().unwrap() = Default::default();
+        }
         let down = active && host.is_key_down(ALT);
         let (open, pending) = {
             let mut s = self.0.lock().unwrap();
             let pressed = down && !s.alt;
+            if !creative(host) {
+                s.enabled.fill(false);
+                s.blocked.fill(false);
+                s.support = None;
+                s.dragging = None;
+                s.confirm = false;
+                s.sliding = false;
+            }
             if !active {
                 *s = State::default();
             }
             s.alt = down;
             if !own {
                 s.origin = None;
+                s.anchor = None;
+                s.dragging = None;
+                s.sliding = false;
+                s.confirm = false;
             }
             if own || host.current_screen().is_some() {
+                *REQUEST.lock().unwrap() = None;
                 s.support = None;
             }
             (pressed && host.current_screen().is_none(), s.pending.take())
         };
+        if own && creative(host) {
+            let mut bank = BANK.lock().unwrap();
+            if bank.icons.is_empty() && bank.edit.is_none() {
+                bank.edit = Some(Edit::Preview);
+            }
+        }
         if own && active {
             match pending {
                 Some(menu::Hit::Mode(i)) => {
@@ -96,12 +157,20 @@ impl Hooks for Context {
         if own && !down {
             host.close_screen();
         } else if open {
-            host.mod_screen_open(ID);
+            if host.mod_screen_open(ID) && creative(host) {
+                BANK.lock().unwrap().edit = Some(Edit::Preview);
+            }
+        }
+    }
+
+    fn gui_layer_post(&self, host: &dyn ClientHost, event: &mut GuiLayerPostEvent<'_>) {
+        if event.layer == "minecraft:hotbar" && host.mod_screen() == Some(ID) {
+            self.0.lock().unwrap().anchor = event.draw.hotbar_origin();
         }
     }
 
     fn gui_render_post(&self, host: &dyn ClientHost, event: &mut GuiRenderPostEvent<'_>) {
-        if host.mod_screen() != Some(ID) || !creative(host) {
+        if host.mod_screen() != Some(ID) || !allowed(host) {
             return;
         }
         menu::draw(host, event, &mut self.0.lock().unwrap());
@@ -112,16 +181,31 @@ impl Hooks for Context {
         host: &dyn ClientHost,
         e: &mut ScreenMouseButtonPressedPreEvent<'_>,
     ) -> Flow {
-        if e.button == 0 && host.mod_screen() == Some(ID) && creative(host) {
+        if e.button == 0 && host.mod_screen() == Some(ID) && allowed(host) {
             let mut s = self.0.lock().unwrap();
             if let Some(hit) = s.origin.and_then(|o| menu::hit(o, host.cursor())) {
+                if hit != menu::Hit::Clear {
+                    s.confirm = false;
+                }
                 match hit {
-                    menu::Hit::Toggle(i) if available(i) => {
-                        s.enabled[i] = !s.enabled[i];
+                    menu::Hit::Mode(i) => {
+                        s.pending = menu::modes(host).get(i).copied().map(menu::Hit::Mode)
                     }
+                    _ if !creative(host) => {}
+                    menu::Hit::Toggle(i) if available(i) => s.enabled[i] = !s.enabled[i],
                     menu::Hit::Toggle(_) => {}
-                    menu::Hit::Reset => s.enabled = [false; 9],
-                    other => s.pending = Some(other),
+                    menu::Hit::Speed(value) => {
+                        SPEED.store(value, Relaxed);
+                        s.sliding = true;
+                    }
+                    menu::Hit::Step(delta) => menu::step(delta),
+                    menu::Hit::Slot(i) => s.dragging = Some(i as usize),
+                    menu::Hit::Clear => {
+                        if s.confirm {
+                            BANK.lock().unwrap().edit = Some(Edit::Clear);
+                        }
+                        s.confirm = !s.confirm;
+                    }
                 }
                 s.blocked = [false; 2];
                 s.support = None;
@@ -131,6 +215,47 @@ impl Hooks for Context {
         Flow::Continue
     }
 
+    fn screen_mouse_button_released_pre(
+        &self,
+        host: &dyn ClientHost,
+        e: &mut ScreenMouseButtonReleasedPreEvent<'_>,
+    ) -> Flow {
+        if e.button != 0 || host.mod_screen() != Some(ID) || !creative(host) {
+            return Flow::Continue;
+        }
+        let mut s = self.0.lock().unwrap();
+        s.sliding = false;
+        if let Some(from) = s.dragging.take()
+            && let Some(menu::Hit::Slot(to)) = s.origin.and_then(|o| menu::hit(o, host.cursor()))
+        {
+            let mut bank = BANK.lock().unwrap();
+            let to = to as usize;
+            if from != to {
+                bank.edit = Some(Edit::Move(bank.index(from), bank.index(to)));
+            } else if to >= 72 {
+                s.pending = Some(menu::Hit::Slot((to % 9) as u8));
+            } else {
+                bank.edit = Some(Edit::Select(bank.index(to) / 9));
+            }
+        }
+        Flow::Cancel
+    }
+    fn screen_mouse_dragged_pre(
+        &self,
+        host: &dyn ClientHost,
+        e: &mut ScreenMouseDraggedPreEvent<'_>,
+    ) -> Flow {
+        if e.button != 0 || host.mod_screen() != Some(ID) || !creative(host) {
+            return Flow::Continue;
+        }
+        let s = self.0.lock().unwrap();
+        if s.sliding
+            && let Some([_, top]) = s.origin
+        {
+            SPEED.store(menu::percent(host.cursor()[1] - top), Relaxed);
+        }
+        Flow::Cancel
+    }
     fn screen_mouse_scrolled_pre(
         &self,
         host: &dyn ClientHost,
@@ -140,14 +265,14 @@ impl Hooks for Context {
             return Flow::Continue;
         }
         let mut s = self.0.lock().unwrap();
-        let slot = match s.pending {
-            Some(menu::Hit::Slot(i)) if i < 9 => i,
-            None => menu::selected(host).unwrap_or(0),
-            _ => return Flow::Cancel,
-        };
-        s.pending = Some(menu::Hit::Slot(
-            (slot + if e.scroll[1] > 0. { 8 } else { 1 }) % 9,
-        ));
+        s.dragging = None;
+        s.confirm = false;
+        let delta = if e.scroll[1] > 0. { 1 } else { -1 };
+        if s.origin.is_some_and(|[x, _]| host.cursor()[0] >= x + 216.) {
+            menu::step(delta * 10);
+        } else {
+            BANK.lock().unwrap().select(delta as isize);
+        }
         Flow::Cancel
     }
 
@@ -164,20 +289,18 @@ impl Hooks for Context {
             return None;
         }
         let v = e.vanilla;
-        let attack = v.attack_clicks > 0;
-        let line =
-            if !e.held_repeat && (attack || v.use_clicks > 0) && s.enabled[2..8].contains(&true) {
-                features::command(host, s.enabled, attack)
-            } else {
-                None
-            };
-        let suppressed = features::suppress(v, &mut s.blocked, line.as_ref().map(|_| attack));
-        if let Some(line) = line {
-            drop(s);
-            if let Err(msg) = host.send_chat(&line) {
-                let _ = host.chat_line(Text::literal(msg));
-            }
-            return suppressed;
+        let request = if !e.held_repeat
+            && v.use_clicks > 0
+            && v.attack_clicks == 0
+            && s.enabled[2..].contains(&true)
+        {
+            features::placement(host, s.enabled)
+        } else {
+            None
+        };
+        let suppressed = features::suppress(v, &mut s.blocked, request.as_ref().map(|_| false));
+        if request.is_some() {
+            *REQUEST.lock().unwrap() = request;
         }
         if suppressed.is_some() {
             return suppressed;
@@ -244,13 +367,24 @@ mod tests {
         assert_eq!(s.adjust(false, queued, A, false), None);
     }
     #[test]
+    fn operator_can_open_but_missing_player_cannot() {
+        assert!(!can_open(None, 4));
+        assert!(can_open(Some(GameMode::Creative), 0));
+        for mode in [GameMode::Survival, GameMode::Adventure, GameMode::Spectator] {
+            assert!(!can_open(Some(mode), 0));
+            assert!(can_open(Some(mode), 1));
+            assert!(can_open(Some(mode), 4));
+        }
+    }
+    #[test]
     fn gaps_and_edges_do_not_toggle() {
         let o = [10., 30.];
-        assert_eq!(menu::hit(o, [10., 30.]), Some(menu::Hit::Toggle(8)));
+        assert_eq!(menu::hit(o, [10., 30.]), Some(menu::Hit::Toggle(7)));
         assert_eq!(menu::hit(o, [10., 50.]), None);
-        assert_eq!(menu::hit(o, [38., 117.]), None);
-        assert_eq!(menu::hit(o, [217., 196.]), Some(menu::Hit::Slot(8)));
-        assert_eq!(menu::hit(o, [38., 177.]), Some(menu::Hit::Slot(0)));
-        assert_eq!(menu::hit(o, [218., 196.]), None);
+        assert_eq!(menu::hit(o, [38., 53.]), Some(menu::Hit::Slot(0)));
+        assert_eq!(menu::hit(o, [217., 232.]), Some(menu::Hit::Slot(80)));
+        assert_eq!(menu::hit(o, [218., 232.]), None);
+        assert_eq!(menu::percent(0.), 999);
+        assert_eq!(menu::percent(190.), 10);
     }
 }

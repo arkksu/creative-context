@@ -24,8 +24,10 @@ with zipfile.ZipFile(sys.argv[1]) as archive:
         if line.startswith("horizon =")
     ):
         sys.exit("Empty or mismatched Horizon API table.")
+    if not any(row["id"] == "game:fn:horizon_client::game::remote::Game::tick_remote" for row in table["entries"]):
+        sys.exit("Missing native tick fingerprint.")
     print("API entries:", len(table["entries"]))
 PY
-cargo horizon-mod fits "$archive" --build nightly
+cargo horizon-mod fits "$archive" --build "$(cat .horizon/sdk/build)"
 mkdir -p "$root/target/horizon-mod"
 cp "$archive" "$root/$archive"

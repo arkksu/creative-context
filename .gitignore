@@ -1,0 +1,4 @@
+target/
+work/
+*.hmod
+.DS_Store
